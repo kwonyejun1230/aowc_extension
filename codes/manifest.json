@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "AOWC (All Of Web Console)",
+  "version": "1.0",
+  "description": "웹페이지 텍스트 수정, 강제 복사, 객체 이동 도구",
+  "permissions": ["activeTab", "scripting"],
+  "action": {
+    "default_title": "AOWC 패널 열기/닫기"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
