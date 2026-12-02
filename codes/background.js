@@ -1,31 +1,105 @@
 chrome.action.onClicked.addListener((tab) => {
-  if (!tab.id || tab.url.startsWith("chrome://")) return;
+  if (!tab.id || !tab.url || tab.url.startsWith("chrome://") || tab.url.startsWith("edge://")) return;
 
+  // 메인 페이지 + 모든 iframe 내부에 동시 주입
   chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    func: toggleAOWCPanel
+    target: { tabId: tab.id, allFrames: true },
+    func: initAOWC
   });
 });
 
-function toggleAOWCPanel() {
+function initAOWC() {
+  const isTopFrame = window === window.top;
   const PANEL_ID = "aowc-floating-panel";
-  const existingPanel = document.getElementById(PANEL_ID);
 
-  // 이미 열려있으면 패널 닫기
-  if (existingPanel) {
-    existingPanel.remove();
-    return;
+  // 이미 열려있으면 패널 제거 (최상위 프레임 기준)
+  if (isTopFrame) {
+    const existingPanel = document.getElementById(PANEL_ID);
+    if (existingPanel) {
+      existingPanel.remove();
+      return;
+    }
   }
 
-  // 상태 관리 객체
-  window.__aowcState = window.__aowcState || {
+  // 모든 프레임(메인 + iframe)에 강제 복사 해제 함수 등록
+  window.__aowcToggleCopy = (active) => {
+    const copyEvents = ["copy", "cut", "paste", "contextmenu", "selectstart", "dragstart", "mousedown", "mouseup", "keydown"];
+    
+    if (!window.__aowcCopyHandler) {
+      window.__aowcCopyHandler = (e) => {
+        const panel = document.getElementById(PANEL_ID);
+        if (panel && panel.contains(e.target)) return;
+        e.stopImmediatePropagation();
+      };
+    }
+
+    if (active) {
+      // 1. CSS 강제 선택 허용
+      if (!document.getElementById("aowc-force-copy-style")) {
+        const style = document.createElement("style");
+        style.id = "aowc-force-copy-style";
+        style.innerHTML = `
+          *, *::before, *::after {
+            user-select: text !important;
+            -webkit-user-select: text !important;
+            -moz-user-select: text !important;
+            -ms-user-select: text !important;
+          }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+      }
+
+      // 2. 인라인 이벤트 제거 및 투명 방해막(z-index 높은 빈 div) 관통
+      document.querySelectorAll("*").forEach((el) => {
+        el.oncopy = null;
+        el.oncut = null;
+        el.oncontextmenu = null;
+        el.onselectstart = null;
+        el.ondragstart = null;
+
+        // 텍스트 없이 화면을 덮는 투명 오버레이 무력화
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        if (
+          rect.width > 200 &&
+          rect.height > 200 &&
+          el.innerText.trim() === "" &&
+          (style.position === "absolute" || style.position === "fixed") &&
+          parseInt(style.zIndex || "0", 10) > 0
+        ) {
+          el.style.pointerEvents = "none";
+        }
+      });
+
+      document.oncontextmenu = null;
+      document.onselectstart = null;
+      window.oncontextmenu = null;
+
+      // 3. 캡처링 단계에서 모든 차단 이벤트 가로채기
+      copyEvents.forEach((evt) => {
+        window.addEventListener(evt, window.__aowcCopyHandler, true);
+        document.addEventListener(evt, window.__aowcCopyHandler, true);
+      });
+    } else {
+      document.getElementById("aowc-force-copy-style")?.remove();
+      copyEvents.forEach((evt) => {
+        window.removeEventListener(evt, window.__aowcCopyHandler, true);
+        document.removeEventListener(evt, window.__aowcCopyHandler, true);
+      });
+    }
+  };
+
+  // iframe 내부라면 UI 패널을 중복으로 그리지 않고 종료
+  if (!isTopFrame) return;
+
+  window.__aowcState = {
     editText: false,
     forceCopy: false,
     moveObj: false,
     hideObj: false
   };
 
-  // 1. 플로팅 UI 생성 (우측 상단 고정)
+  // 플로팅 UI 생성
   const panel = document.createElement("div");
   panel.id = PANEL_ID;
   Object.assign(panel.style, {
@@ -61,7 +135,6 @@ function toggleAOWCPanel() {
 
   document.body.appendChild(panel);
 
-  // 버튼 공통 스타일 적용
   const styleBtn = (btn, isActive) => {
     Object.assign(btn.style, {
       padding: "8px 10px",
@@ -87,10 +160,9 @@ function toggleAOWCPanel() {
   btnReset.style.backgroundColor = "#45475a";
   btnReset.style.textAlign = "center";
 
-  // 닫기 버튼
   panel.querySelector("#aowc-close").onclick = () => panel.remove();
 
-  // [기능 1] 텍스트 수정 (designMode)
+  // [기능 1] 텍스트 수정
   btnEdit.onclick = () => {
     window.__aowcState.editText = !window.__aowcState.editText;
     const active = window.__aowcState.editText;
@@ -99,37 +171,29 @@ function toggleAOWCPanel() {
     styleBtn(btnEdit, active);
   };
 
-  // [기능 2] 강제 복사 및 우클릭 해제
-  const forceEnableEvents = (e) => {
-    if (window.__aowcState.forceCopy) e.stopPropagation();
-  };
+  // [기능 2] 강제 복사 (메인 + 모든 하위 iframe 동시 실행)
   btnCopy.onclick = () => {
     window.__aowcState.forceCopy = !window.__aowcState.forceCopy;
     const active = window.__aowcState.forceCopy;
     btnCopy.textContent = `강제 복사/우클릭: ${active ? "ON" : "OFF"}`;
     styleBtn(btnCopy, active);
 
-    if (active) {
-      const style = document.createElement("style");
-      style.id = "aowc-force-copy-style";
-      style.innerHTML = `* { user-select: text !important; -webkit-user-select: text !important; }`;
-      document.head.appendChild(style);
-
-      ["copy", "cut", "paste", "contextmenu", "selectstart", "dragstart"].forEach((evt) => {
-        document.addEventListener(evt, forceEnableEvents, true);
-      });
-    } else {
-      document.getElementById("aowc-force-copy-style")?.remove();
-    }
+    window.__aowcToggleCopy(active);
+    document.querySelectorAll("iframe").forEach((iframe) => {
+      try {
+        iframe.contentWindow.__aowcToggleCopy?.(active);
+      } catch (e) {}
+    });
   };
 
-  // [기능 3] 객체 이동 (마우스로 요소 드래그)
+  // [기능 3] 객체 이동
   let dragTarget = null;
   let startX = 0, startY = 0, origX = 0, origY = 0;
 
   const onMouseDown = (e) => {
     if (!window.__aowcState.moveObj || panel.contains(e.target)) return;
     e.preventDefault();
+    e.stopImmediatePropagation();
     dragTarget = e.target;
     startX = e.clientX;
     startY = e.clientY;
@@ -167,22 +231,42 @@ function toggleAOWCPanel() {
     styleBtn(btnMove, active);
 
     if (active) {
-      document.addEventListener("mousedown", onMouseDown, true);
-      document.addEventListener("mousemove", onMouseMove, true);
-      document.addEventListener("mouseup", onMouseUp, true);
+      window.addEventListener("mousedown", onMouseDown, true);
+      window.addEventListener("mousemove", onMouseMove, true);
+      window.addEventListener("mouseup", onMouseUp, true);
     } else {
-      document.removeEventListener("mousedown", onMouseDown, true);
-      document.removeEventListener("mousemove", onMouseMove, true);
-      document.removeEventListener("mouseup", onMouseUp, true);
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("mousemove", onMouseMove, true);
+      window.removeEventListener("mouseup", onMouseUp, true);
     }
   };
 
-  // [기능 4] 클릭 요소 숨기기 (방해되는 팝업/배너 제거용)
-  const onHideClick = (e) => {
+  // [기능 4] 클릭 요소 숨기기
+  let hoveredEl = null;
+
+  const onHideHover = (e) => {
+    if (!window.__aowcState.hideObj || panel.contains(e.target)) return;
+    if (hoveredEl && hoveredEl !== e.target) {
+      hoveredEl.style.outline = "";
+    }
+    hoveredEl = e.target;
+    hoveredEl.style.outline = "2px solid #f38ba8";
+  };
+
+  const onHideMouseDown = (e) => {
     if (!window.__aowcState.hideObj || panel.contains(e.target)) return;
     e.preventDefault();
-    e.stopPropagation();
-    e.target.style.display = "none";
+    e.stopImmediatePropagation();
+    const target = e.target;
+    target.style.outline = "";
+    target.style.setProperty("display", "none", "important");
+    hoveredEl = null;
+  };
+
+  const blockClick = (e) => {
+    if (!window.__aowcState.hideObj || panel.contains(e.target)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
   };
 
   btnHide.onclick = () => {
@@ -192,9 +276,14 @@ function toggleAOWCPanel() {
     styleBtn(btnHide, active);
 
     if (active) {
-      document.addEventListener("click", onHideClick, true);
+      window.addEventListener("mouseover", onHideHover, true);
+      window.addEventListener("mousedown", onHideMouseDown, true);
+      window.addEventListener("click", blockClick, true);
     } else {
-      document.removeEventListener("click", onHideClick, true);
+      if (hoveredEl) hoveredEl.style.outline = "";
+      window.removeEventListener("mouseover", onHideHover, true);
+      window.removeEventListener("mousedown", onHideMouseDown, true);
+      window.removeEventListener("click", blockClick, true);
     }
   };
 

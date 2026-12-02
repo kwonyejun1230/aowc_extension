@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AOWC (All Of Web Console)",
-  "version": "1.0",
+  "version": "1.1",
   "description": "웹페이지 텍스트 수정, 강제 복사, 객체 이동 도구",
   "permissions": ["activeTab", "scripting"],
   "action": {
