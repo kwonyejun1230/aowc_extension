@@ -1,3 +1,5 @@
+const GAS_EXEC_URL = "https://script.google.com/macros/s/AKfycbyvYIFf3FOEsAuQz4owSfPSyCwfZ2fVqyC-HyU-7cRQrMCKEnF04Nqc5xapMKxK44Zb/exec";
+
 chrome.action.onClicked.addListener((tab) => {
   if (!tab.id || !tab.url || tab.url.startsWith("chrome://") || tab.url.startsWith("edge://")) return;
 
@@ -6,6 +8,35 @@ chrome.action.onClicked.addListener((tab) => {
     target: { tabId: tab.id, allFrames: true },
     func: initAOWC
   });
+});
+
+// 서비스 워커에서 Apps Script 웹 앱(/exec)으로 AI 요청 전달
+const CLIENT_SECRET_TOKEN = "^4zErz_Kg@ZGYb36Z2=v1G{h";
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.type === "AOWC_ASK_AI") {
+    fetch(GAS_EXEC_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({
+        token: CLIENT_SECRET_TOKEN,
+        prompt: msg.prompt || "",
+        systemInstruction: msg.systemInstruction || "간결하고 명확하게 한국어로 답변하세요."
+      })
+    })
+      .then(async (res) => {
+        const text = await res.text();
+        try {
+          return JSON.parse(text);
+        } catch {
+          return { error: "JSON 파싱 실패", raw: text };
+        }
+      })
+      .then((data) => sendResponse({ ok: !data.error, data }))
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+
+    return true;
+  }
 });
 
 function initAOWC() {
@@ -24,7 +55,7 @@ function initAOWC() {
   // 모든 프레임(메인 + iframe)에 강제 복사 해제 함수 등록
   window.__aowcToggleCopy = (active) => {
     const copyEvents = ["copy", "cut", "paste", "contextmenu", "selectstart", "dragstart", "mousedown", "mouseup", "keydown"];
-    
+
     if (!window.__aowcCopyHandler) {
       window.__aowcCopyHandler = (e) => {
         const panel = document.getElementById(PANEL_ID);
@@ -106,7 +137,7 @@ function initAOWC() {
     position: "fixed",
     top: "16px",
     right: "16px",
-    width: "230px",
+    width: "250px",
     backgroundColor: "#1e1e2e",
     color: "#cdd6f4",
     borderRadius: "12px",
@@ -130,6 +161,15 @@ function initAOWC() {
       <button id="btn-move" class="aowc-btn">객체 이동(드래그): OFF</button>
       <button id="btn-hide" class="aowc-btn">클릭 요소 숨기기: OFF</button>
       <button id="btn-reset" class="aowc-btn" style="margin-top:4px; background:#45475a; color:#f9e2af;">페이지 새로고침</button>
+    </div>
+    <div style="margin-top:12px; padding-top:10px; border-top:1px solid #313244; display:flex; flex-direction:column; gap:6px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="color:#89b4fa; font-weight:bold; font-size:12px;">AI 텍스트 (Flash Lite)</span>
+        <button id="btn-grab-sel" style="padding:2px 6px; font-size:11px; border-radius:4px; border:none; background:#313244; color:#cdd6f4; cursor:pointer;">선택글 넣기</button>
+      </div>
+      <textarea id="aowc-ai-input" rows="3" placeholder="질문이나 요약할 텍스트 입력..." style="width:100%; box-sizing:border-box; border-radius:6px; border:1px solid #45475a; background:#181825; color:#cdd6f4; padding:6px; font-size:12px; resize:vertical;"></textarea>
+      <button id="btn-ai-send" style="padding:7px 10px; border-radius:6px; border:none; background:#89b4fa; color:#11111b; font-weight:bold; cursor:pointer;">AI 전송</button>
+      <div id="aowc-ai-output" style="min-height:42px; max-height:160px; overflow-y:auto; background:#181825; border:1px solid #313244; border-radius:6px; padding:6px; font-size:12px; white-space:pre-wrap; user-select:text;">대기 중...</div>
     </div>
   `;
 
@@ -289,4 +329,57 @@ function initAOWC() {
 
   // [기능 5] 초기화
   btnReset.onclick = () => location.reload();
+
+  // [기능 6] AI 텍스트 호출 (Apps Script /exec 경유)
+  const aiInput = panel.querySelector("#aowc-ai-input");
+  const aiOutput = panel.querySelector("#aowc-ai-output");
+  const btnGrabSel = panel.querySelector("#btn-grab-sel");
+  const btnAiSend = panel.querySelector("#btn-ai-send");
+
+  // 패널 내 입력창에서 페이지 단축키/이벤트 간섭 방지
+  ["keydown", "keyup", "keypress", "mousedown", "click"].forEach((evt) => {
+    aiInput.addEventListener(evt, (e) => e.stopPropagation());
+  });
+
+  btnGrabSel.onclick = () => {
+    const sel = window.getSelection ? window.getSelection().toString().trim() : "";
+    if (sel) {
+      aiInput.value = sel;
+    } else {
+      aiOutput.textContent = "선택된 텍스트가 없습니다.";
+    }
+  };
+
+  btnAiSend.onclick = () => {
+    const prompt = aiInput.value.trim();
+    if (!prompt) {
+      aiOutput.textContent = "내용을 입력하거나 선택글을 넣어주세요.";
+      return;
+    }
+
+    btnAiSend.disabled = true;
+    btnAiSend.textContent = "요청 중...";
+    aiOutput.textContent = "응답 기다리는 중...";
+
+    chrome.runtime.sendMessage(
+      {
+        type: "AOWC_ASK_AI",
+        prompt
+      },
+      (res) => {
+        btnAiSend.disabled = false;
+        btnAiSend.textContent = "AI 전송";
+
+        if (chrome.runtime.lastError) {
+          aiOutput.textContent = "확장 메시지 오류: " + chrome.runtime.lastError.message;
+          return;
+        }
+        if (!res || !res.ok) {
+          aiOutput.textContent = "오류: " + (res?.error || res?.data?.error || "알 수 없는 오류");
+          return;
+        }
+        aiOutput.textContent = res.data.text || "(빈 응답)";
+      }
+    );
+  };
 }
