@@ -1,14 +1,18 @@
 {
   "manifest_version": 3,
   "name": "AOWC (All Of Web Console)",
-  "version": "1.1",
+  "version": "1.2",
   "icons": {
     "16": "icon.png",
     "32": "icon.png",
     "48": "icon.png"
   },
-  "description": "웹페이지 텍스트 수정, 강제 복사, 객체 이동, 객체 삭제 도구",
+  "description": "웹페이지 텍스트 수정, 강제 복사, 객체 이동, 객체 삭제, AI 도구",
   "permissions": ["activeTab", "scripting"],
+  "host_permissions": [
+    "https://script.google.com/*",
+    "https://script.googleusercontent.com/*"
+  ],
   "action": {
     "default_title": "AOWC 패널 열기/닫기"
   },
