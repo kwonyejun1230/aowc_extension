@@ -1,4 +1,4 @@
-const GAS_EXEC_URL = "https://script.google.com/macros/s/AKfycbyvYIFf3FOEsAuQz4owSfPSyCwfZ2fVqyC-HyU-7cRQrMCKEnF04Nqc5xapMKxK44Zb/exec";
+const GAS_EXEC_URL = "https://script.google.com/macros/s/AKfycbx848riTt33iAA4tUjX_qc_NqdP8M9T3YSg28SUIgorMB-5CjCt7WdRCbVa3KsImpAQ/exec";
 
 chrome.action.onClicked.addListener((tab) => {
   if (!tab.id || !tab.url || tab.url.startsWith("chrome://") || tab.url.startsWith("edge://")) return;
