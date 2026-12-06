@@ -21,7 +21,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       body: JSON.stringify({
         token: CLIENT_SECRET_TOKEN,
         prompt: msg.prompt || "",
-        systemInstruction: msg.systemInstruction || "간결하고 명확하게 한국어로 답변하세요."
+        systemInstruction: msg.systemInstruction || "간결하고 명확하게 한국어로 답변하세요. 또한 마크 다운 문법은 쓰지 마십시오"
       })
     })
       .then(async (res) => {
@@ -123,12 +123,15 @@ function initAOWC() {
   // iframe 내부라면 UI 패널을 중복으로 그리지 않고 종료
   if (!isTopFrame) return;
 
-  window.__aowcState = {
+  window.__aowcState = window.__aowcState || {
     editText: false,
     forceCopy: false,
     moveObj: false,
     hideObj: false
   };
+
+  // 되돌리기 이력 스택 초기화
+  window.__aowcHistory = window.__aowcHistory || [];
 
   // 플로팅 UI 생성
   const panel = document.createElement("div");
@@ -160,6 +163,7 @@ function initAOWC() {
       <button id="btn-copy" class="aowc-btn">강제 복사/우클릭: OFF</button>
       <button id="btn-move" class="aowc-btn">객체 이동(드래그): OFF</button>
       <button id="btn-hide" class="aowc-btn">클릭 요소 숨기기: OFF</button>
+      <button id="btn-undo" class="aowc-btn" style="background:#313244; color:#89b4fa; text-align:center;">되돌리기 (0)</button>
       <button id="btn-reset" class="aowc-btn" style="margin-top:4px; background:#45475a; color:#f9e2af;">페이지 새로고침</button>
     </div>
     <div style="margin-top:12px; padding-top:10px; border-top:1px solid #313244; display:flex; flex-direction:column; gap:6px;">
@@ -193,22 +197,169 @@ function initAOWC() {
   const btnCopy = panel.querySelector("#btn-copy");
   const btnMove = panel.querySelector("#btn-move");
   const btnHide = panel.querySelector("#btn-hide");
+  const btnUndo = panel.querySelector("#btn-undo");
   const btnReset = panel.querySelector("#btn-reset");
 
   [btnEdit, btnCopy, btnMove, btnHide].forEach((b) => styleBtn(b, false));
+  styleBtn(btnUndo, false);
+  btnUndo.style.textAlign = "center";
+  btnUndo.style.color = "#89b4fa";
+
   styleBtn(btnReset, false);
   btnReset.style.backgroundColor = "#45475a";
+  btnReset.style.color = "#f9e2af";
   btnReset.style.textAlign = "center";
+
+  // 되돌리기 버튼 상태 갱신
+  const updateUndoUI = () => {
+    const count = window.__aowcHistory.length;
+    btnUndo.textContent = `되돌리기 (${count})`;
+    btnUndo.disabled = count === 0;
+    btnUndo.style.opacity = count === 0 ? "0.5" : "1";
+    btnUndo.style.cursor = count === 0 ? "default" : "pointer";
+  };
+
+  const pushHistory = (entry) => {
+    window.__aowcHistory.push(entry);
+    updateUndoUI();
+  };
+
+  // 현재 상태 반영
+  btnEdit.textContent = `텍스트 수정: ${window.__aowcState.editText ? "ON" : "OFF"}`;
+  styleBtn(btnEdit, window.__aowcState.editText);
+  btnCopy.textContent = `강제 복사/우클릭: ${window.__aowcState.forceCopy ? "ON" : "OFF"}`;
+  styleBtn(btnCopy, window.__aowcState.forceCopy);
+  btnMove.textContent = `객체 이동(드래그): ${window.__aowcState.moveObj ? "ON" : "OFF"}`;
+  styleBtn(btnMove, window.__aowcState.moveObj);
+  btnHide.textContent = `클릭 요소 숨기기: ${window.__aowcState.hideObj ? "ON" : "OFF"}`;
+  styleBtn(btnHide, window.__aowcState.hideObj);
+  updateUndoUI();
 
   panel.querySelector("#aowc-close").onclick = () => panel.remove();
 
-  // [기능 1] 텍스트 수정
+// [기능 1] 텍스트 수정 (입력 직전 스냅샷 저장으로 확실하게 복원)
+  const getTargetElementFromSelection = (fallbackTarget) => {
+    const sel = window.getSelection ? window.getSelection() : null;
+    let node = sel && sel.anchorNode ? sel.anchorNode : fallbackTarget;
+    if (!node) return null;
+    let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    if (!el || panel.contains(el) || el === document.body || el === document.documentElement) {
+      return null;
+    }
+    // 너무 큰 컨테이너(body 직계 대형 래퍼 등) 대신 실제 텍스트를 가진 가장 가까운 요소 사용
+    const leafOrSmall = el.closest("p, h1, h2, h3, h4, h5, h6, li, td, th, a, span, strong, em, b, i, label, button");
+    return leafOrSmall && !panel.contains(leafOrSmall) ? leafOrSmall : el;
+  };
+
+  let pendingEl = null;
+  let pendingBeforeHtml = null;
+  let lastRecordedEntry = null;
+
+  const captureBeforeSnapshot = (e) => {
+    if (!window.__aowcState.editText) return;
+    if (panel.contains(e.target)) return;
+
+    // 이미 다른 요소를 수정 중이었다면 먼저 변경 여부 커밋
+    flushEditSnapshot();
+
+    const target = getTargetElementFromSelection(e.target);
+    if (!target) return;
+
+    pendingEl = target;
+    pendingBeforeHtml = target.innerHTML;
+  };
+
+  const flushEditSnapshot = () => {
+    if (!pendingEl || pendingBeforeHtml === null) return;
+    if (!pendingEl.isConnected) {
+      pendingEl = null;
+      pendingBeforeHtml = null;
+      return;
+    }
+
+    const nowHtml = pendingEl.innerHTML;
+    if (nowHtml !== pendingBeforeHtml) {
+      // 같은 요소에 연속으로 수정이 쌓일 때는 최초 스냅샷(prevHtml)을 유지
+      if (
+        lastRecordedEntry &&
+        lastRecordedEntry.type === "editElement" &&
+        lastRecordedEntry.el === pendingEl &&
+        window.__aowcHistory[window.__aowcHistory.length - 1] === lastRecordedEntry
+      ) {
+        // 기존 prevHtml 유지
+      } else {
+        const entry = {
+          type: "editElement",
+          el: pendingEl,
+          prevHtml: pendingBeforeHtml
+        };
+        pushHistory(entry);
+        lastRecordedEntry = entry;
+      }
+      // 다음 변경을 위해 기준점 갱신
+      pendingBeforeHtml = nowHtml;
+    }
+  };
+
+  const onEditKeyDown = (e) => {
+    if (!window.__aowcState.editText || panel.contains(e.target)) return;
+    // 문자 입력, 백스페이스, 삭제, 엔터 등 실제 편집 키가 눌리기 직전 스냅샷 확보
+    if (!pendingEl || !pendingEl.isConnected) {
+      const target = getTargetElementFromSelection(e.target);
+      if (target) {
+        pendingEl = target;
+        pendingBeforeHtml = target.innerHTML;
+      }
+    }
+  };
+
+  const onEditInput = (e) => {
+    if (!window.__aowcState.editText || panel.contains(e.target)) return;
+    if (!pendingEl || !pendingEl.isConnected) {
+      const target = getTargetElementFromSelection(e.target);
+      if (target) {
+        pendingEl = target;
+        // input 시점엔 이미 바뀐 뒤일 수 있으므로, 그 전 값이 없다면 현재 값이라도 잡아둠
+        pendingBeforeHtml = target.innerHTML;
+      }
+    }
+    flushEditSnapshot();
+  };
+
+  const toggleEditListeners = (enable) => {
+    if (enable) {
+      window.addEventListener("mousedown", captureBeforeSnapshot, true);
+      window.addEventListener("keydown", onEditKeyDown, true);
+      window.addEventListener("input", onEditInput, true);
+    } else {
+      flushEditSnapshot();
+      pendingEl = null;
+      pendingBeforeHtml = null;
+      lastRecordedEntry = null;
+      window.removeEventListener("mousedown", captureBeforeSnapshot, true);
+      window.removeEventListener("keydown", onEditKeyDown, true);
+      window.removeEventListener("input", onEditInput, true);
+    }
+  };
+
+  if (window.__aowcState.editText) {
+    toggleEditListeners(true);
+  }
+
   btnEdit.onclick = () => {
-    window.__aowcState.editText = !window.__aowcState.editText;
-    const active = window.__aowcState.editText;
-    document.designMode = active ? "on" : "off";
-    btnEdit.textContent = `텍스트 수정: ${active ? "ON" : "OFF"}`;
-    styleBtn(btnEdit, active);
+    const prevActive = window.__aowcState.editText;
+    const nextActive = !prevActive;
+    window.__aowcState.editText = nextActive;
+    document.designMode = nextActive ? "on" : "off";
+    btnEdit.textContent = `텍스트 수정: ${nextActive ? "ON" : "OFF"}`;
+    styleBtn(btnEdit, nextActive);
+
+    toggleEditListeners(nextActive);
+
+    pushHistory({
+      type: "editText",
+      prevActive
+    });
   };
 
   // [기능 2] 강제 복사 (메인 + 모든 하위 iframe 동시 실행)
@@ -229,6 +380,9 @@ function initAOWC() {
   // [기능 3] 객체 이동
   let dragTarget = null;
   let startX = 0, startY = 0, origX = 0, origY = 0;
+  let prevTransformInline = "";
+  let prevOutlineInline = "";
+  let hasMoved = false;
 
   const onMouseDown = (e) => {
     if (!window.__aowcState.moveObj || panel.contains(e.target)) return;
@@ -237,6 +391,10 @@ function initAOWC() {
     dragTarget = e.target;
     startX = e.clientX;
     startY = e.clientY;
+    hasMoved = false;
+
+    prevTransformInline = dragTarget.style.transform;
+    prevOutlineInline = dragTarget.style.outline;
 
     const transform = window.getComputedStyle(dragTarget).transform;
     if (transform && transform !== "none") {
@@ -254,12 +412,24 @@ function initAOWC() {
     if (!dragTarget) return;
     const dx = e.clientX - startX;
     const dy = e.clientY - startY;
+    if (dx !== 0 || dy !== 0) hasMoved = true;
     dragTarget.style.transform = `translate(${origX + dx}px, ${origY + dy}px)`;
   };
 
   const onMouseUp = () => {
     if (dragTarget) {
-      dragTarget.style.outline = "";
+      const target = dragTarget;
+      const nextTransformInline = target.style.transform;
+      target.style.outline = prevOutlineInline;
+
+      if (hasMoved && target.isConnected) {
+        pushHistory({
+          type: "moveObj",
+          el: target,
+          prevTransform: prevTransformInline,
+          nextTransform: nextTransformInline
+        });
+      }
       dragTarget = null;
     }
   };
@@ -283,13 +453,15 @@ function initAOWC() {
 
   // [기능 4] 클릭 요소 숨기기
   let hoveredEl = null;
+  let hoveredPrevOutline = "";
 
   const onHideHover = (e) => {
     if (!window.__aowcState.hideObj || panel.contains(e.target)) return;
     if (hoveredEl && hoveredEl !== e.target) {
-      hoveredEl.style.outline = "";
+      hoveredEl.style.outline = hoveredPrevOutline;
     }
     hoveredEl = e.target;
+    hoveredPrevOutline = hoveredEl.style.outline;
     hoveredEl.style.outline = "2px solid #f38ba8";
   };
 
@@ -298,9 +470,24 @@ function initAOWC() {
     e.preventDefault();
     e.stopImmediatePropagation();
     const target = e.target;
-    target.style.outline = "";
+    const prevDisplayInline = target.style.display;
+    const prevDisplayPriority = target.style.getPropertyPriority("display");
+    const outlineToRestore = target === hoveredEl ? hoveredPrevOutline : target.style.outline;
+
+    target.style.outline = outlineToRestore;
     target.style.setProperty("display", "none", "important");
-    hoveredEl = null;
+
+    if (target === hoveredEl) {
+      hoveredEl = null;
+      hoveredPrevOutline = "";
+    }
+
+    pushHistory({
+      type: "hideObj",
+      el: target,
+      prevDisplay: prevDisplayInline,
+      prevPriority: prevDisplayPriority
+    });
   };
 
   const blockClick = (e) => {
@@ -320,17 +507,47 @@ function initAOWC() {
       window.addEventListener("mousedown", onHideMouseDown, true);
       window.addEventListener("click", blockClick, true);
     } else {
-      if (hoveredEl) hoveredEl.style.outline = "";
+      if (hoveredEl) {
+        hoveredEl.style.outline = hoveredPrevOutline;
+        hoveredEl = null;
+        hoveredPrevOutline = "";
+      }
       window.removeEventListener("mouseover", onHideHover, true);
       window.removeEventListener("mousedown", onHideMouseDown, true);
       window.removeEventListener("click", blockClick, true);
     }
   };
 
-  // [기능 5] 초기화
+  // [기능 5] 되돌리기
+  btnUndo.onclick = () => {
+    const entry = window.__aowcHistory.pop();
+    updateUndoUI();
+    if (!entry) return;
+
+    if (entry.type === "moveObj") {
+      if (entry.el && entry.el.isConnected) {
+        entry.el.style.transform = entry.prevTransform;
+      }
+    } else if (entry.type === "hideObj") {
+      if (entry.el && entry.el.isConnected) {
+        if (entry.prevDisplay) {
+          entry.el.style.setProperty("display", entry.prevDisplay, entry.prevPriority || "");
+        } else {
+          entry.el.style.removeProperty("display");
+        }
+      }
+    } else if (entry.type === "editText") {
+      window.__aowcState.editText = entry.prevActive;
+      document.designMode = entry.prevActive ? "on" : "off";
+      btnEdit.textContent = `텍스트 수정: ${entry.prevActive ? "ON" : "OFF"}`;
+      styleBtn(btnEdit, entry.prevActive);
+    }
+  };
+
+  // [기능 6] 초기화
   btnReset.onclick = () => location.reload();
 
-  // [기능 6] AI 텍스트 호출 (Apps Script /exec 경유)
+  // [기능 7] AI 텍스트 호출 (Apps Script /exec 경유)
   const aiInput = panel.querySelector("#aowc-ai-input");
   const aiOutput = panel.querySelector("#aowc-ai-output");
   const btnGrabSel = panel.querySelector("#btn-grab-sel");
